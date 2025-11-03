@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>Bem-vinda</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: system-ui, sans-serif;
+      height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      background: url('/static/df511b0761e22df8de8b34e02a75c304578f7c73(1).png') no-repeat center center/cover;
+      color: #fff;
+      text-align: center;
+    }
+    .overlay {
+      background: rgba(0, 0, 0, 0.5);
+      padding: 2rem;
+      border-radius: 12px;
+      max-width: 600px;
+      width: 90%;
+    }
+    h1 {
+      margin-bottom: 1rem;
+      font-size: 2rem;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: .75rem;
+      margin-bottom: 1rem;
+    }
+    button {
+      padding: .6rem 1.2rem;
+      font-weight: 600;
+      cursor: pointer;
+      border: none;
+      border-radius: 6px;
+      background: #4caf50;
+      color: #fff;
+      transition: background .3s;
+    }
+    button:disabled {
+      background: #777;
+      cursor: not-allowed;
+    }
+    button:hover:enabled {
+      background: #45a049;
+    }
+    #status { margin: .5rem 0; }
+    #timer { font-variant-numeric: tabular-nums; }
+    audio { width: 100%; margin-top: 1rem; }
+    .progress {
+      height: 8px;
+      background: rgba(255,255,255,0.3);
+      border-radius: 4px;
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .bar {
+      height: 100%;
+      width: 0%;
+      background: #76ff03;
+      transition: width .2s;
+    }
+    a#downloadLink {
+      display: inline-block;
+      margin-top: 1rem;
+      color: #fff;
+      text-decoration: underline;
+    }
+  </style>
+</head>
+<body>
+  <div class="overlay">
+    <h1>Diga seu nome</h1>
+
+    <div class="controls">
+      <button id="startBtn">Iniciar</button>
+      <button id="stopBtn" disabled>Parar</button>
+      <button id="sendBtn" disabled>Enviar</button>
+    </div>
+
+    <div id="status">Aguardando…</div>
+    <div>Tempo: <span id="timer">00:00</span></div>
+    <div class="progress"><div class="bar" id="levelBar"></div></div>
+
+    <audio id="player" controls></audio>
+    <a id="downloadLink" href="#" download="gravacao.wav" style="display:none;">Baixar arquivo</a>
+  </div>
+
+  <script>
+/* SCRIPT: grava WAV 16kHz mono no cliente, mantém aparência original.
+   Substitui o uso de MediaRecorder/WebM -> evita dependência de ffmpeg no servidor.
+*/
+
+let audioCtx = null;
+let sourceNode = null;
+let analyser = null;
+let processor = null;
+let stream = null;
+let recording = false;
+let buffers = [];
+let sampleRateAtStart = 48000;
+let rafId = null;
+let timerInterval = null;
+let startTime = null;
+let wavBlob = null;
+
+const startBtn = document.getElementById('startBtn');
+const stopBtn = document.getElementById('stopBtn');
+const sendBtn = document.getElementById('sendBtn');
+const statusEl = document.getElementById('status');
+const timerEl = document.getElementById('timer');
+const player = document.getElementById('player');
+const downloadLink = document.getElementById('downloadLink');
+const levelBar = document.getElementById('levelBar');
+
+function formatTime(ms) {
+  const s = Math.floor(ms / 1000);
+  const m = String(Math.floor(s / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  return `${m}:${ss}`;
+}
+
+function mergeBuffers(list, len) {
+  const result = new Float32Array(len);
+  let offset = 0;
+  for (let i = 0; i < list.length; i++) {
+    result.set(list[i], offset);
+    offset += list[i].length;
+  }
+  return result;
+}
+
+function downsampleBuffer(buffer, sampleRate, outRate) {
+  if (outRate === sampleRate) return buffer;
+  const ratio = sampleRate / outRate;
+  const newLength = Math.round(buffer.length / ratio);
+  const result = new Float32Array(newLength);
+  let offsetResult = 0;
+  let offsetBuffer = 0;
+  while (offsetResult < newLength) {
+    const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
+    let accum = 0, count = 0;
+    for (let i = offsetBuffer; i < nextOffsetBuffer && i < buffer.length; i++) {
+      accum += buffer[i];
+      count++;
+    }
+    result[offsetResult] = count ? accum / count : 0;
+    offsetResult++;
+    offsetBuffer = nextOffsetBuffer;
+  }
+  return result;
+}
+
+function encodeWAV(samples, sampleRate) {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  function writeString(view, offset, string) {
+    for (let i = 0; i < string.length; i++) {
+      view.setUint8(offset + i, string.charCodeAt(i));
+    }
+  }
+
+  writeString(view, 0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeString(view, 8, 'WAVE');
+  writeString(view, 12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeString(view, 36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+
+  let offset = 44;
+  for (let i = 0; i < samples.length; i++, offset += 2) {
+    let s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  }
+
+  return new Blob([view], { type: 'audio/wav' });
+}
+
+function updateLevelMeter() {
+  if (!analyser) return;
+  const data = new Uint8Array(analyser.frequencyBinCount);
+  analyser.getByteFrequencyData(data);
+  const avg = data.reduce((a, b) => a + b, 0) / data.length;
+  const pct = Math.min(100, Math.max(0, (avg / 128) * 100));
+  levelBar.style.width = pct + '%';
+  rafId = requestAnimationFrame(updateLevelMeter);
+}
+
+startBtn.addEventListener('click', async () => {
+  buffers = [];
+  wavBlob = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    sampleRateAtStart = audioCtx.sampleRate || 48000;
+
+    sourceNode = audioCtx.createMediaStreamSource(stream);
+
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 1024;
+    sourceNode.connect(analyser);
+
+    // ScriptProcessor para capturar amostras (compatível amplo)
+    const bufferSize = 4096;
+    processor = audioCtx.createScriptProcessor(bufferSize, 1, 1);
+    processor.onaudioprocess = (e) => {
+      if (!recording) return;
+      const input = e.inputBuffer.getChannelData(0);
+      buffers.push(new Float32Array(input));
+    };
+    sourceNode.connect(processor);
+    processor.connect(audioCtx.destination);
+
+    recording = true;
+    startTime = Date.now();
+    timerEl.textContent = '00:00';
+    timerInterval = setInterval(() => {
+      if (recording) timerEl.textContent = formatTime(Date.now() - startTime);
+    }, 200);
+
+    updateLevelMeter();
+
+    statusEl.textContent = 'Gravando…';
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+    sendBtn.disabled = true;
+    downloadLink.style.display = 'none';
+  } catch (err) {
+    console.error(err);
+    statusEl.textContent = 'Erro ao acessar o microfone.';
+  }
+});
+
+stopBtn.addEventListener('click', () => {
+  if (!recording) return;
+  recording = false;
+
+  try { processor.disconnect(); } catch (e) {}
+  try { sourceNode.disconnect(); } catch (e) {}
+  try { analyser.disconnect(); } catch (e) {}
+  try { audioCtx.close(); } catch (e) {}
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (rafId) cancelAnimationFrame(rafId);
+  if (timerInterval) clearInterval(timerInterval);
+
+  // montar WAV 16kHz mono
+  const totalLen = buffers.reduce((acc, b) => acc + b.length, 0);
+  const merged = mergeBuffers(buffers, totalLen);
+  const down = downsampleBuffer(merged, sampleRateAtStart, 16000);
+  wavBlob = encodeWAV(down, 16000);
+
+  const url = URL.createObjectURL(wavBlob);
+  player.src = url;
+  downloadLink.href = url;
+  downloadLink.style.display = 'inline-block';
+  downloadLink.download = 'gravacao.wav';
+
+  statusEl.textContent = 'Gravação concluída. Pronto para enviar.';
+  startBtn.disabled = false;
+  stopBtn.disabled = true;
+  sendBtn.disabled = false;
+});
+
+sendBtn.addEventListener('click', async () => {
+  if (!wavBlob) {
+    statusEl.textContent = 'Nenhum áudio para enviar.';
+    return;
+  }
+  statusEl.textContent = 'Enviando…';
+  sendBtn.disabled = true;
+
+  const fd = new FormData();
+  fd.append('audio', wavBlob, 'gravacao.wav');
+
+  try {
+    const resp = await fetch('/upload-audio', { method: 'POST', body: fd });
+    const text = await resp.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch (e) { /* não JSON */ }
+
+    console.log('Resposta HTTP:', resp.status, resp.statusText);
+    console.log('Resposta body:', text);
+
+    if (!resp.ok) {
+      statusEl.textContent = data && data.message ? `Servidor: ${data.message}` : `Erro: ${text || resp.statusText}`;
+      return;
+    }
+
+    statusEl.textContent = data && data.message ? `Servidor: ${data.message}` : 'Enviado com sucesso';
+    if (data && data.image_url) window.open(data.image_url, '_blank');
+  } catch (err) {
+    console.error('Erro no fetch:', err);
+    statusEl.textContent = 'Erro ao enviar áudio (ver console).';
+  } finally {
+    sendBtn.disabled = false;
+  }
+});
+  </script>
+
+</body>
+</html>

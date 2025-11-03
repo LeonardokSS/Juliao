@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>Bem-vinda</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: system-ui, sans-serif;
+      height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      background: url('/df511b0761e22df8de8b34e02a75c304578f7c73\(1\).png') no-repeat center center/cover;
+      color: #fff;
+      text-align: center;
+    }
+    .overlay {
+      background: rgba(0, 0, 0, 0.5);
+      padding: 2rem;
+      border-radius: 12px;
+      max-width: 600px;
+      width: 90%;
+    }
+    h1 {
+      margin-bottom: 1rem;
+      font-size: 2rem;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: .75rem;
+      margin-bottom: 1rem;
+    }
+    button {
+      padding: .6rem 1.2rem;
+      font-weight: 600;
+      cursor: pointer;
+      border: none;
+      border-radius: 6px;
+      background: #4caf50;
+      color: #fff;
+      transition: background .3s;
+    }
+    button:disabled {
+      background: #777;
+      cursor: not-allowed;
+    }
+    button:hover:enabled {
+      background: #45a049;
+    }
+    #status { margin: .5rem 0; }
+    #timer { font-variant-numeric: tabular-nums; }
+    audio { width: 100%; margin-top: 1rem; }
+    .progress {
+      height: 8px;
+      background: rgba(255,255,255,0.3);
+      border-radius: 4px;
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .bar {
+      height: 100%;
+      width: 0%;
+      background: #76ff03;
+      transition: width .2s;
+    }
+    a#downloadLink {
+      display: inline-block;
+      margin-top: 1rem;
+      color: #fff;
+      text-decoration: underline;
+    }
+  </style>
+</head>
+<body>
+  <div class="overlay">
+    <h1>Bem vinda</h1>
+
+    <div class="controls">
+      <button id="startBtn">Iniciar</button>
+      <button id="stopBtn" disabled>Parar</button>
+      <button id="sendBtn" disabled>Enviar</button>
+    </div>
+
+    <div id="status">Aguardando…</div>
+    <div>Tempo: <span id="timer">00:00</span></div>
+    <div class="progress"><div class="bar" id="levelBar"></div></div>
+
+    <audio id="player" controls></audio>
+    <a id="downloadLink" href="#" download="gravacao.webm" style="display:none;">Baixar arquivo</a>
+  </div>
+
+  <script>
+    let mediaRecorder;
+    let chunks = [];
+    let stream;
+    let startTime;
+    let audioCtx, sourceNode;
+
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const sendBtn = document.getElementById('sendBtn');
+    const statusEl = document.getElementById('status');
+    const timerEl = document.getElementById('timer');
+    const player = document.getElementById('player');
+    const downloadLink = document.getElementById('downloadLink');
+    const levelBar = document.getElementById('levelBar');
+
+    function formatTime(ms) {
+      const s = Math.floor(ms / 1000);
+      const m = String(Math.floor(s / 60)).padStart(2, '0');
+      const ss = String(s % 60).padStart(2, '0');
+      return `${m}:${ss}`;
+    }
+
+    async function setupMeter() {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      sourceNode = audioCtx.createMediaStreamSource(stream);
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 1024;
+      sourceNode.connect(analyser);
+
+      function updateLevel() {
+        const data = new Uint8Array(analyser.frequencyBinCount);
+        analyser.getByteFrequencyData(data);
+        const avg = data.reduce((a, b) => a + b, 0) / data.length;
+        const pct = Math.min(100, Math.max(0, (avg / 128) * 100));
+        levelBar.style.width = `${pct}%`;
+        requestAnimationFrame(updateLevel);
+      }
+      updateLevel();
+    }
+
+    startBtn.addEventListener('click', async () => {
+      chunks = [];
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
+        mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+        mediaRecorder.onstop = () => {
+          const blob = new Blob(chunks, { type: 'audio/webm' });
+          const url = URL.createObjectURL(blob);
+          player.src = url;
+          downloadLink.href = url;
+          downloadLink.style.display = 'inline-block';
+          sendBtn.disabled = false;
+          statusEl.textContent = 'Gravação concluída. Pronto para enviar.';
+        };
+        mediaRecorder.start();
+        await setupMeter();
+        startTime = Date.now();
+        statusEl.textContent = 'Gravando…';
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+
+        const timerInt = setInterval(() => {
+          if (mediaRecorder && mediaRecorder.state === 'recording') {
+            timerEl.textContent = formatTime(Date.now() - startTime);
+          } else {
+            clearInterval(timerInt);
+          }
+        }, 200);
+      } catch (err) {
+        statusEl.textContent = 'Erro ao acessar o microfone.';
+        console.error(err);
+      }
+    });
+
+    stopBtn.addEventListener('click', () => {
+      if (mediaRecorder && mediaRecorder.state === 'recording') {
+        mediaRecorder.stop();
+        stopBtn.disabled = true;
+        startBtn.disabled = false;
+        if (audioCtx) audioCtx.close();
+        stream.getTracks().forEach(t => t.stop());
+      }
+    });
+
+    sendBtn.addEventListener('click', async () => {
+      const blob = new Blob(chunks, { type: 'audio/webm' });
+      const formData = new FormData();
+      formData.append('audio', blob, 'gravacao.webm');
+
+      statusEl.textContent = 'Enviando…';
+      sendBtn.disabled = true;
+
+      try {
+        const resp = await fetch('/upload-audio', {
+          method: 'POST',
+          body: formData
+        });
+        if (!resp.ok) throw new Error('Falha no upload');
+        const data = await resp.json();
+        statusEl.textContent = `Servidor: ${data.message}`;
+      } catch (err) {
+        statusEl.textContent = 'Erro ao enviar áudio.';
+        console.error(err);
+      } finally {
+        sendBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
